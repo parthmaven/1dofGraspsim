@@ -31,7 +31,7 @@ from shapely.geometry import box
 from shapely.ops import unary_union
 
 from .jaw import Jaw
-from .mj1 import BAD_STATE, DROP, GRIP, OBJ, TABLE, _fmt, _min_jerk
+from .mj1 import BAD_STATE, DROP, GRIP, OBJ, TABLE, _fmt, _min_jerk, _p
 from .objects import G, GraspObject, Material
 from .scenario import Scenario
 from .sensor import Wrench, worst
@@ -200,6 +200,33 @@ def t4a_pose(jaw: Jaw, W: float, lip: dict[str, float]) -> dict[str, Any]:
             **_depths(F, F, zA, lip)}
 
 
+def t4a_pose_at(jaw: Jaw, W: float, zA: float, lip: dict[str, float], open_deg: float | None = None) -> dict[str, Any]:
+    """t4a_pose at a set hook height: the lip's underside `zA` (mm) below the pivot line. The jaw closes from
+    `open_deg` (the stroke's end without it) until it first meets the crate; it hooks if the tooth then sits under the
+    lip with the lip clear of the pocket. The descent at `open_deg` must clear the lips, as t4a_pose's."""
+    fing, px = jaw.sides[1].outline, jaw.pivot_x
+    hi = math.degrees(jaw.phi_max) if open_deg is None else float(open_deg)
+    C = _crate(W, zA, lip)
+    if _overlap(_world(fing, hi, px), C):
+        return {"ok": False, "reason": f"the open jaw meets the crate at {hi:.1f} deg with the lip {zA:.1f} mm down"}
+    a, b = max(0.25, math.degrees(jaw.phi_meet)), hi
+    if not _overlap(_world(fing, a, px), C):
+        return {"ok": False, "reason": "closes to the meet without touching the crate"}
+    for _ in range(40):
+        m = 0.5 * (a + b)
+        a, b = (m, b) if _overlap(_world(fing, m, px), C) else (a, m)
+    phi_h = b
+    F = _world(fing, phi_h, px)
+    under = F.intersection(box(W + 0.3, zA - 40.0, W + lip["out_mm"], zA))
+    if under.is_empty:
+        return {"ok": False, "reason": f"meets the crate at {phi_h:.2f} deg with no tooth under the lip"}
+    gap = zA - under.bounds[3]
+    if _reachable(fing, W, phi_h, zA, hi, px, lip) is None:
+        return {"ok": False, "reason": f"hooks at {phi_h:.2f} deg but can't clear the lips on the way down"}
+    return {"ok": True, "hook_deg": phi_h, "open_deg": hi, "zA_mm": zA, "W_mm": W, "seat_gap_mm": gap,
+            **_depths(F, F, zA, lip)}
+
+
 def t4b_pose(jaw: Jaw, lip: dict[str, float]) -> dict[str, Any]:
     """Where the jaw closes on a wall with the outside (right) finger's undercut round the lip and the inside finger
     on the inner face: the smallest angle at which the wall fits between them with a hook. The wall's outer face is
@@ -270,13 +297,27 @@ def container(b1: dict[str, Any], case: str, which: str | None = None) -> dict[s
 def simulate_t4(jaw: Jaw, sc: Scenario, b1: dict[str, Any], case: str = "t4b", which: str | None = None, *,
                 friction_scale: float = 1.0, height_mm: float = 0.0, shake_g: float | None = None,
                 stop_g: float | None = None, stop_sign: float = 1.0, brake: float | None = None,
-                power_s: float | None = None, tau: float | None = None, record: bool = False) -> dict[str, Any]:
+                power_s: float | None = None, tau: float | None = None, record: bool = False,
+                zA_mm: float | None = None, open_deg: float | None = None, seat_Nm: float | None = None,
+                brake_finger: str = "R", pivot_pad: dict[str, Any] | None = None, mass_kg: float | None = None,
+                bearing: dict[str, Any] | None = None) -> dict[str, Any]:
     """One T4 run. `case` is "t4a" (one gripper spans the crate) or "t4b" (two arms, `which` container);
     `height_mm` raises the jaw that far above the planned hook height (the +-3 mm placement corners); `stop_sign`
-    is the stop's direction along x, toward gripper A's outside finger when positive; `brake` is N m per gripper."""
+    is the stop's direction along x, toward gripper A's outside finger when positive; `brake` is N m per gripper.
+
+    Card 5's bin runs (T4a): `zA_mm` sets the hook height (the lip's underside below the pivot line, mm) and
+    `open_deg` the opening the jaw descends at. `seat_Nm` closes and squeezes at that torque per finger (a light
+    seat), then at the squeeze's end sets the whole `brake` on `brake_finger`'s joint alone (the driven finger;
+    the gears carry the other) and turns the drive off for the rest of the run. `pivot_pad` hangs each finger's pad
+    on its seat as t5.py's, with the seat's friction at its preload alone (the pads carry nothing in the bin), and
+    `tilt0_deg` its starting tilt. `mass_kg` replaces the container's mass. `bearing` reads the bearing next to the
+    gear by hand from the run (VAL R19.2, SR's split): 0.936 of the mesh force (gear torque over `mesh_r_mm`)
+    plus `a_mm` / 17.2 of the finger's hook load, for each `a_mm`."""
     cfg = b1.get("t4", {}) or {}
     lip = t4_lip(b1)
     ct = container(b1, case, which)
+    if mass_kg is not None:
+        ct["mass"] = float(mass_kg)
     tau = float((cfg.get("torque_Nm_per_finger") or {}).get(case, jaw.torque)) if tau is None else float(tau)
     shake_g = float((b1.get("shake_g") or {}).get("T4", 0.25)) if shake_g is None else float(shake_g)
     stop_g = float(cfg.get("stop_g", 1.0)) if stop_g is None else float(stop_g)
@@ -285,9 +326,13 @@ def simulate_t4(jaw: Jaw, sc: Scenario, b1: dict[str, Any], case: str = "t4b", w
     power_s = float(pc.get("hold_s", 5.0)) if power_s is None else float(power_s)
     Xo = ct["across"] / 2
     row: dict[str, Any] = {"case": case, "container": ct["key"], "friction_scale": friction_scale, "height_mm": height_mm,
+                           "seat_Nm": seat_Nm, "brake_finger": brake_finger if seat_Nm is not None else "",
                            "shake_g": shake_g, "stop_g": stop_g, "stop_sign": stop_sign, "brake_Nm": brake,
                            "finger_torque_Nm": tau, "mass_kg": ct["mass"]}
-    pose = t4a_pose(jaw, Xo * 1e3, lip) if case == "t4a" else t4b_pose(jaw, lip)
+    if case == "t4a" and zA_mm is not None:
+        pose = t4a_pose_at(jaw, Xo * 1e3, float(zA_mm), lip, open_deg)
+    else:
+        pose = t4a_pose(jaw, Xo * 1e3, lip) if case == "t4a" else t4b_pose(jaw, lip)
     row.update({f"pose_{k}": v for k, v in pose.items() if k not in ("ok", "reason")})
     if not pose["ok"]:
         return {**row, "ok": True, "passed": False, "score": 0.0, "limiting": "geometry",
@@ -314,7 +359,7 @@ def simulate_t4(jaw: Jaw, sc: Scenario, b1: dict[str, Any], case: str = "t4b", w
     x_axis = 0.0 if case == "t4a" else Xo - pose["W_mm"] * 1e-3
     builders, grip_xml, assets = {}, [], []
     for g, sgn, jw in grippers:
-        b = _GripperBuilder(g, jw, obj, sc, b1, 0.0, {1: phi_h, -1: phi_h}, friction_scale, 1.0, 0.0)
+        b = _GripperBuilder(g, jw, obj, sc, b1, 0.0, {1: phi_h, -1: phi_h}, friction_scale, 1.0, 0.0, pivot=pivot_pad)
         builders[g] = b
         fingers = []
         for side in (1, -1):
@@ -394,13 +439,26 @@ def simulate_t4(jaw: Jaw, sc: Scenario, b1: dict[str, Any], case: str = "t4b", w
     data = mujoco.MjData(model)
     row.update(z_start_mm=d_up * 1e3, arm_x_mm=x_axis * 1e3, elements=sum(len(bb.elements) for bb in builders.values()),
                substeps=bA.substeps)
+    if pivot_pad is not None:
+        fr = float(pivot_pad.get("mu", 0.15)) * float(pivot_pad.get("preload_N", 30.0)) * float(pivot_pad.get("r_mm", 15.0)) * 1e-3
+        for g in builders:
+            for tag, h in builders[g].pad_hinges.items():
+                j_ = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, h["joint"])
+                model.dof_frictionloss[model.jnt_dofadr[j_]] = fr
+                data.qpos[model.jnt_qposadr[j_]] = math.radians(float(pivot_pad.get("tilt0_deg", 0.0)))
+        row.update(pad_seat_friction_Nm=fr, pad_tilt0_deg=float(pivot_pad.get("tilt0_deg", 0.0)))
     return _run(model, data, sc, b1, cfg, builders, [g for g, _, _ in grippers], case, row, phi_h, phi_d, d_up, tau,
-                brake, power_s, shake_g, stop_g, stop_sign, k_servo, kv_arm, record)
+                brake, power_s, shake_g, stop_g, stop_sign, k_servo, kv_arm, record, seat_Nm, brake_finger,
+                pivot_pad, bearing)
 
 
 def _run(model, data, sc: Scenario, b1: dict, cfg: dict, builders: dict, gs: list[str], case: str, row: dict[str, Any],
          phi_h: float, phi_d: float, d_up: float, tau: float, brake: float, power_s: float, shake_g: float,
-         stop_g: float, stop_sign: float, k_servo: float, kv_arm: float, record: bool) -> dict[str, Any]:
+         stop_g: float, stop_sign: float, k_servo: float, kv_arm: float, record: bool, seat_Nm: float | None = None,
+         brake_finger: str = "R", pivot_pad: dict[str, Any] | None = None,
+         bearing: dict[str, Any] | None = None) -> dict[str, Any]:
+    if seat_Nm is not None:
+        tau = float(seat_Nm)
     jid = lambda n: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, n)
     qadr = lambda n: model.jnt_qposadr[jid(n)]
     dadr = lambda n: model.jnt_dofadr[jid(n)]
@@ -563,8 +621,39 @@ def _run(model, data, sc: Scenario, b1: dict, cfg: dict, builders: dict, gs: lis
                             face_res_end_mm=min(s - lo, hi - s), face_tilt_deg=face_tilt(f, fnames[k]))
             w_best[f] = best
 
+    # Card 5's readings from the squeeze's end: the brake's and the gears' torques, each finger's load from the
+    # container and its angle, by phase, as 5 ms averages; the bearing next to the gear by hand; the pads' clearance.
+    reading = seat_Nm is not None or bearing is not None or pivot_pad is not None
+    eq_gear = {g: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_EQUALITY, f"gear{g}") for g in gs}
+    d_brake = {g: d_j[g][0 if brake_finger == "R" else 1] for g in gs}
+    rbuf = {k: collections.deque(maxlen=n_avg) for k in ("brake", "gear", *[f"H{f}" for f in range(nf)])}
+    rpk: dict[str, dict[str, float]] = collections.defaultdict(dict)
+    phi_ext = {nm: [math.inf, -math.inf] for nm in names_f}
+    brg = bearing or {}
+    mesh_r = float(brg.get("mesh_r_mm", 19.0)) * 1e-3
+    a_list = [float(a) for a in brg.get("a_mm", (4.0, 23.0))]
+    pad_uv = (pivot_pad or {}).get("outline_uv", [(42.0, 43.75), (122.0, 43.75), (122.0, 55.75), (42.0, 55.75)])
+    pad_body = {nm: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"{nm}pad") for nm in names_f} if pivot_pad else {}
+    pad_gap = [math.inf, math.nan, ""]
+
+    def pad_poly(nm: str):
+        from shapely.geometry import Polygon
+        bid, side = pad_body[nm], (1 if nm.endswith("R") else -1)
+        Rm, x0 = data.xmat[bid].reshape(3, 3), data.xpos[bid]
+        pts = []
+        for u_, v_ in pad_uv:
+            X, Z = _p(u_, v_, side)
+            w_ = x0 + Rm @ np.array([X, 0.0, Z])
+            pts.append((w_[0] * 1e3, w_[2] * 1e3))
+        return Polygon(pts)
+
+    def peak(key: str, ph: str, v: float) -> None:
+        d = rpk[key]
+        d[ph] = max(d.get(ph, -math.inf), v)
+
     ref = ref_th = None
     slip = slip_pk = tilt_pk = 0.0
+    reref = False
     power_ref = None
     power_slip = 0.0
     dropped = ""
@@ -576,6 +665,8 @@ def _run(model, data, sc: Scenario, b1: dict, cfg: dict, builders: dict, gs: lis
     seat_min = {f: math.inf for f in hook}
     seat_pk = {f: 0.0 for f in hook}
     seat_buf = {f: collections.deque(maxlen=n_avg) for f in hook}
+    # Each lip's time off its seat (5 ms load under SEATED_N) from the stop's start to the power cut, total and longest.
+    off_s = {f: [0.0, 0.0, 0.0] for f in hook}
     cam = {g: 0.0 for g in gs}
     phi_lock = {}
     brake_on = None
@@ -592,7 +683,7 @@ def _run(model, data, sc: Scenario, b1: dict, cfg: dict, builders: dict, gs: lis
             elif t < t_close:
                 u = -min(max(kv_drive * (w_slow + om), brake_floor), tau)
             elif t < tl.t_power:
-                u = -tau
+                u = -tau if seat_Nm is None or t < t0 else 0.0
             else:
                 u = 0.0
             data.ctrl[drive[g][0]] = data.ctrl[drive[g][1]] = u
@@ -621,6 +712,10 @@ def _run(model, data, sc: Scenario, b1: dict, cfg: dict, builders: dict, gs: lis
             zc -= d_up
         data.ctrl[a_kx] = xc + kv_c / kp_c * vxc
         data.ctrl[a_kz] = zc + kv_c / kp_c * vzc
+        if seat_Nm is not None and t >= t0 and brake_on is None:
+            for g in gs:
+                model.dof_frictionloss[d_j[g][0 if brake_finger == "R" else 1]] = brake
+            brake_on = t
         if t >= tl.t_power and brake_on is None:
             for g in gs:
                 for d in d_j[g]:
@@ -640,12 +735,45 @@ def _run(model, data, sc: Scenario, b1: dict, cfg: dict, builders: dict, gs: lis
             Fc, Fn, Fe = contacts()
             if t_now < tl.t_power:
                 window(t_now, phase_at(t_now), Fn, Fe)
+        if reading and pad_body and keep and t_now >= t_close0:
+            for g in gs:
+                dd = pad_poly(f"{g}R").distance(pad_poly(f"{g}L"))
+                if dd < pad_gap[0]:
+                    pad_gap[:] = [dd, t_now, phase_at(t_now)]
+        if reading and t_now >= t0:
+            ph = phase_at(t_now) if t_now < tl.t_power else "power"
+            g = gs[0]
+            ne = data.nefc
+            ty, idn, fo = data.efc_type[:ne], data.efc_id[:ne], data.efc_force[:ne]
+            mb = (ty == mujoco.mjtConstraint.mjCNSTR_FRICTION_DOF) & (idn == d_brake[g])
+            mg = (ty == mujoco.mjtConstraint.mjCNSTR_EQUALITY) & (idn == eq_gear[g])
+            rbuf["brake"].append(abs(float(fo[mb].sum())) if brake_on is not None else 0.0)
+            rbuf["gear"].append(abs(float(fo[mg].sum())))
+            for f in range(nf):
+                rbuf[f"H{f}"].append(float(np.hypot(*Fc[f].sum(axis=0))))
+            if len(rbuf["gear"]) == n_avg:
+                av = {k: sum(v) / n_avg for k, v in rbuf.items()}
+                peak("brake_Nm", ph, av["brake"])
+                peak("gear_Nm", ph, av["gear"])
+                for f in range(nf):
+                    peak(f"{names_f[f]}_hook_N", ph, av[f"H{f}"])
+                    for a_ in a_list:
+                        peak(f"{names_f[f]}_bearing_a{a_:g}_kN", ph,
+                             (0.936 * av["gear"] / mesh_r + a_ / 17.2 * av[f"H{f}"]) * 1e-3)
+            for f, nm in enumerate(names_f):
+                ph_ = math.degrees(float(data.qpos[q_j[gs[f // 2]][f % 2]]))
+                phi_ext[nm][0], phi_ext[nm][1] = min(phi_ext[nm][0], ph_), max(phi_ext[nm][1], ph_)
         if t < tl.t_settle:
             continue
         t = data.time
         rel = np.array([data.qpos[q_cx] - data.qpos[qadr("kx")], data.qpos[q_cz] - data.qpos[qadr("kz")]])
         if ref is None:
             ref, ref_th = rel.copy(), float(data.qpos[q_cth])
+        if seat_Nm is not None and not reref and t >= tl.t_lift:
+            # The bin: the arm lifts the seat up to the lip before the bin rises, by design, so its slip counts from
+            # the lift's end, once the lips are seated.
+            row["lift_seating_mm"] = float(np.hypot(*(rel - ref))) * 1e3
+            ref, ref_th, slip_pk, tilt_pk, reref = rel.copy(), float(data.qpos[q_cth]), 0.0, 0.0, True
         slip = float(np.hypot(*(rel - ref)))
         for f, (pr, _) in hook.items():
             fz = float(Fc[f, pr, 1])
@@ -654,6 +782,14 @@ def _run(model, data, sc: Scenario, b1: dict, cfg: dict, builders: dict, gs: lis
                 seat_min[f] = min(seat_min[f], sum(seat_buf[f]) / len(seat_buf[f]))
                 seat_pk[f] = max(seat_pk[f], sum(seat_buf[f]) / len(seat_buf[f]))
                 seat_series[f].append(fz)
+                if tl.stop is not None and t >= tl.stop[0]:
+                    o = off_s[f]
+                    if sum(seat_buf[f]) / len(seat_buf[f]) < SEATED_N:
+                        o[0] += dt
+                        o[2] += dt
+                        o[1] = max(o[1], o[2])
+                    else:
+                        o[2] = 0.0
         if t >= tl.t_lift and t < tl.t_power:
             seat_t.append(t)
             for g in gs:
@@ -675,6 +811,14 @@ def _run(model, data, sc: Scenario, b1: dict, cfg: dict, builders: dict, gs: lis
         if slip > DROP:
             dropped = tl.phase(t)
             break
+    if reading:
+        for k, d in rpk.items():
+            row[f"{k}_by_phase"] = {ph: round(v, 4) for ph, v in d.items()}
+            row[f"{k}_max"] = max(d.values()) if d else math.nan
+        for nm, (lo, hi) in phi_ext.items():
+            row[f"{nm}_phi_min_deg"], row[f"{nm}_phi_max_deg"] = lo, hi
+        row.update(pad_gap_min_mm=pad_gap[0], pad_gap_t_s=pad_gap[1], pad_gap_phase=pad_gap[2],
+                   brake_set_s=brake_on if brake_on is not None else math.nan, t_squeeze_end_s=t0, t_power_s=tl.t_power)
     for g in gs:
         row.update(wrench[g].readings(f"{g}_"))
     row.update(worst(row, "".join(gs)))
@@ -716,6 +860,7 @@ def _run(model, data, sc: Scenario, b1: dict, cfg: dict, builders: dict, gs: lis
         row[f"{nm}_seat_min_N"] = seat_min[f] if math.isfinite(seat_min[f]) else math.nan
         row[f"{nm}_seated"] = seated[nm]
         row[f"{nm}_seated_share"] = float(np.mean(s > SEATED_N)) if len(s) else 0.0
+        row[f"{nm}_off_seat_in_stop_s"], row[f"{nm}_off_seat_longest_s"] = off_s[f][0], off_s[f][1]
     for g in gs:
         row[f"{g}_cam_deg"] = math.degrees(cam[g])
     held = dropped in ("", "power")
@@ -735,7 +880,8 @@ def _run(model, data, sc: Scenario, b1: dict, cfg: dict, builders: dict, gs: lis
                 "margins": margins, "dropped_in": dropped, "slip_mm": slip_pk * 1e3, "tilt_deg": math.degrees(tilt_pk),
                 "power_cut_held": bool(dropped == "" and power_ref is not None and power_slip <= max_slip),
                 "power_cut_slip_mm": power_slip * 1e3,
-                "pass_rule": "held, each lip seated through the stop, slip within 2 mm"})
+                "pass_rule": "held, each lip seated through the stop, slip within 2 mm"
+                             + (" from the lift's end" if seat_Nm is not None else "")})
     if record:
         row["trace"] = {k: np.asarray(v) for k, v in trace.items()}
     return row

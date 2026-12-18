@@ -31,7 +31,7 @@ CFG = ROOT / "config"
 B1 = CFG / "batch1"
 SPEC_FILES = {"P0": "p0-platform-step", "S1": "s1-platform-plus", "S2": "s2-deep-reach", "S3": "s3-top-edge-clamp",
               "S4": "s4-asymmetric-pair", "S5": "s5-l-cradle-crank", "S6": "s6-monolithic-crowned-face",
-              "S5L": "s5l-set-l-pivot-pad"}
+              "S5L": "s5l-set-l-pivot-pad", "S5LB": "s5l-bin-175"}
 FILLS = ("catalog", "loose", "settled")
 PINCHES = (20.0, 30.0, 50.0)
 BLANKS = ("chipboard_0p5mm", "chipboard_0p5mm_short")
@@ -312,7 +312,8 @@ def job_t5(job: dict[str, Any]) -> dict[str, Any]:
                     power_s=job.get("power_s"), shake_g=job.get("shake_g"), hub_contact=job.get("hub_contact", True),
                     approach=job.get("approach", "close"), hold=job.get("hold", "servo"),
                     close_dump=bool(job.get("dump_dir")), close_only=bool(job.get("close_only")),
-                    pivot_pad=job.get("pivot_pad"), record=bool(job.get("record")))
+                    pivot_pad=job.get("pivot_pad"), record=bool(job.get("record")),
+                    approach_push_N=job.get("approach_push_N"))
     out = {**job, "kind": "mujoco", "seconds": round(time.time() - t0, 1)}
     dump = r.pop("close_dump", None)
     for k in ("frames", "model_xml"):

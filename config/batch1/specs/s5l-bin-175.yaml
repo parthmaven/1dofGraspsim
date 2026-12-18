@@ -1,0 +1,124 @@
+# S5LB: set L with card 5's bin pocket (moving-mechanisms.md, card 5 and appendix B; FP's drawing sheet, revision 4):
+# S5L's finger, pad and seat, with the tooth's pocket 20 mm deep, a 20 or 25 mm mouth along the face, and its seat
+# cut level under the lip, `seat_run` mm out from the tooth's tip at `seat_deg` (the hooked jaw angle per finger),
+# then square to the face. The tooth is `tooth_back` mm thicker behind the cut, keeping its root (FP, VAL R20.1).
+# Simulation spec for appendix F's 175 mm finger runs (T4a, the 212 mm bin), written from s5l-set-l-pivot-pad.yaml.
+# Frame: graspsim2d finger-local, mm. u along the finger, v inward; the face plane is v = 17.75.
+
+id: S5LB
+name: L cradle, set L, pivoting pad and the bin pocket
+author: SIM (mechanism sims, from FP's S5 and set L)
+batch: 1
+status: simulation
+moving_parts: "the pad, +/-3 deg on its seat (pivot_pad); the bin pocket has none"
+idea: >
+  S5's L at 175 mm with set L's 22 mm step, which carries card 1's 120 x 80 mm pad on a spherical seat at u 83,
+  centred in the pad's face and in its plane. The 2D model takes the seat's in-plane half as a hinge.
+
+strategy:
+  T5: "The pads' faces seat the L on the case's wall and bottom; the seat lets each pad lie flat on the case within 3 deg"
+
+fingers:
+  symmetric: true
+  asymmetric_for: []
+  outside:
+    root: platform
+    outline:
+      - [46.0, 17.75]
+      - [52.0, 17.75]
+      - [52.0, "17.75 + step_height"]                                     # the step, 22 mm proud, u 52 - 94
+      - ["pad_seat_u - neck_half", "17.75 + step_height"]
+      - ["pad_seat_u - neck_half", "pad_face_v - pad_plate - pad_thickness"]   # the neck: the dome in its seat
+      - ["pad_u0", "pad_face_v - pad_plate - pad_thickness"]             # the plate's back, v 43.75
+      - ["pad_u0", "pad_face_v - pad_thickness"]
+      - ["pad_u0 + pad_length", "pad_face_v - pad_thickness"]            # the plate under the polyurethane
+      - ["pad_u0 + pad_length", "pad_face_v - pad_plate - pad_thickness"]
+      - ["pad_seat_u + neck_half", "pad_face_v - pad_plate - pad_thickness"]
+      - ["pad_seat_u + neck_half", "17.75 + step_height"]
+      - ["step_end", "17.75 + step_height"]
+      - ["step_end", 17.75]
+      - ["finger_reach - chisel_length - tooth_length - undercut_length", 17.75]        # undercut near wall
+      - ["finger_reach - chisel_length - tooth_length - undercut_length", "17.75 - undercut_depth"]
+      - ["finger_reach - chisel_length - tooth_length + seat_run * sin(radians(seat_deg))", "17.75 - undercut_depth"]   # square below the level run
+      - ["finger_reach - chisel_length - tooth_length + seat_run * sin(radians(seat_deg))", "17.75 - seat_run * cos(radians(seat_deg))"]   # the level seat
+      - ["finger_reach - chisel_length - tooth_length", 17.75]
+      - ["finger_reach - chisel_length", 17.75]
+      - ["finger_reach - chisel_length", "17.75 - chisel_setback - (chisel_length * tan(radians(15.52 + 0.106 * (160 - finger_reach))))"]
+      - ["finger_reach", "17.75 - chisel_setback"]
+      - ["finger_reach", "17.75 - chisel_setback - tip_land"]
+      - ["finger_reach - chisel_length", "17.75 - chisel_setback - (chisel_length * tan(radians(15.52 + 0.106 * (160 - finger_reach)))) - 3.0"]
+      - ["finger_reach - chisel_length - 6.0 + tooth_back", "17.75 - undercut_depth - ligament"]
+      - ["finger_reach - chisel_length - tooth_length - undercut_length", "17.75 - undercut_depth - ligament"]
+      - [46.0, -21.25]
+    body_width_mm:
+      - [42, 75]
+      - [78, 75]
+      - [78, 97]
+      - [90, 97]
+      - [90, 60]
+      - [180, 60]
+    pads:
+      - name: pivot_pad
+        role: case
+        side: inner
+        face: [["pad_u0 + pad_chamfer", "pad_face_v"], ["pad_u0 + pad_length", "pad_face_v"]]
+        crown_radius_mm: null
+        thickness_mm: "pad_thickness"
+        shore_a: "pad_shore"
+        width_mm: "pad_width"
+        material: "polyurethane, keyed into the 8 mm plate; chamfered 2 mm at its inner end (card 1, appendix B)"
+    features:
+      hard_stop:
+        type: l_angle
+        opening_deg: 45
+        where: "S5's two stop arms, one per finger, at 45 deg"
+  inside: same
+
+search:
+  base_concept: S5
+  existing_variables:
+    active: [finger_reach, finger_torque, pad_thickness, pad_shore]
+    fixed: {}
+    narrow:
+      finger_reach: [150, 180]
+      finger_torque: [2.0, 8.0]
+      pad_thickness: [3, 6]
+      pad_shore: [40, 60]
+    nominal:
+      finger_reach: 175
+      finger_torque: 4.0
+      pad_thickness: 4
+      pad_shore: 50
+  new_variables:
+    step_height: {range: [22, 22], unit: mm, nominal: 22, meaning: "set L's step above the face plane"}
+    step_end: {range: [94, 94], unit: mm, nominal: 94, meaning: "the step's far end; it starts at u 52"}
+    pad_face_v: {range: [55.75, 55.75], unit: mm, nominal: 55.75, meaning: "the pad's face, where S5's 38 mm step face was"}
+    pad_u0: {range: [42, 42], unit: mm, nominal: 42, meaning: "the pad's inner end from the pivot"}
+    pad_length: {range: [80, 80], unit: mm, nominal: 80, meaning: "along the finger"}
+    pad_width: {range: [120, 120], unit: mm, nominal: 120, meaning: "across the finger"}
+    pad_plate: {range: [8, 8], unit: mm, nominal: 8, meaning: "the plate under the polyurethane"}
+    pad_chamfer: {range: [2, 2], unit: mm, nominal: 2, meaning: "the face's chamfer at its inner end"}
+    pad_seat_u: {range: [83, 83], unit: mm, nominal: 83, meaning: "the seat's centre along the finger"}
+    neck_half: {range: [7, 7], unit: mm, nominal: 7, meaning: "half the neck's length; it stands for the dome and carries no contact"}
+    chisel_length: {range: [18, 19], unit: mm, nominal: 18, meaning: "as S5"}
+    chisel_setback: {range: [0.5, 2.0], unit: mm, nominal: 1.0, meaning: "as S5"}
+    tip_land: {range: [0.8, 1.1], unit: mm, nominal: 1.0, meaning: "as S5"}
+    tooth_length: {range: [10, 11], unit: mm, nominal: 10, meaning: "as S5"}
+    undercut_length: {range: [20, 25], unit: mm, nominal: 20, meaning: "the pocket's mouth along the face (card 5: at least 20, 25 preferred)"}
+    undercut_depth: {range: [20, 20], unit: mm, nominal: 20, meaning: "the pocket's depth (card 5)"}
+    seat_run: {range: [6, 8], unit: mm, nominal: 8, meaning: "the level seat's run out from the tooth's tip, under the 6 mm lip"}
+    seat_deg: {range: [38.8, 38.8], unit: deg, nominal: 38.8, meaning: "the jaw angle per finger at which the seat is level"}
+    tooth_back: {range: [5, 5], unit: mm, nominal: 5, meaning: "the tooth thickened behind the level cut"}
+    ligament: {range: [11, 16], unit: mm, nominal: 13, meaning: "as S5"}
+
+stroke:
+  readings: [45]
+
+materials:
+  finger: common
+  print_orientation: flat
+
+notes: >
+  Set L for appendix F's 175 mm finger runs: S5L with card 5's pocket. The level seat is cut only under the lip,
+  as FP's revision 4 drawing sheet; below that the pocket is square to the face. Strength of the tooth isn't
+  simulated; its thickening only keeps the outline's back clear of the cut.
