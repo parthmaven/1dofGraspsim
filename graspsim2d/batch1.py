@@ -30,7 +30,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CFG = ROOT / "config"
 B1 = CFG / "batch1"
 SPEC_FILES = {"P0": "p0-platform-step", "S1": "s1-platform-plus", "S2": "s2-deep-reach", "S3": "s3-top-edge-clamp",
-              "S4": "s4-asymmetric-pair", "S5": "s5-l-cradle-crank", "S6": "s6-monolithic-crowned-face"}
+              "S4": "s4-asymmetric-pair", "S5": "s5-l-cradle-crank", "S6": "s6-monolithic-crowned-face",
+              "S5L": "s5l-set-l-pivot-pad"}
 FILLS = ("catalog", "loose", "settled")
 PINCHES = (20.0, 30.0, 50.0)
 BLANKS = ("chipboard_0p5mm", "chipboard_0p5mm_short")
@@ -293,6 +294,10 @@ def job_t5(job: dict[str, Any]) -> dict[str, Any]:
     from .t5 import case_object, simulate_t5
     c = ctx()
     j = get_jaw(job["design"], job["reading"], job.get("values"), job.get("reach_cap"))
+    if job.get("stroke_end_deg") is not None:
+        # A jaw whose pads meet well open (set L's): its stroke ends at the stop's angle per finger, not a reading on.
+        from dataclasses import replace
+        j = replace(j, phi_max=math.radians(float(job["stroke_end_deg"])))
     b1 = {**c["b1"], **job.get("b1_over", {})}
     close = {k: float(job[k]) for k in ("approach_m_s", "close_rad_s", "close_torque_Nm") if job.get(k) is not None}
     if job.get("close_gear_friction"):
@@ -306,9 +311,13 @@ def job_t5(job: dict[str, Any]) -> dict[str, Any]:
                     brake=job.get("brake", 30.0), stop_g=job.get("stop_g"), cut_before_stop=job.get("cut_before_stop", False),
                     power_s=job.get("power_s"), shake_g=job.get("shake_g"), hub_contact=job.get("hub_contact", True),
                     approach=job.get("approach", "close"), hold=job.get("hold", "servo"),
-                    close_dump=bool(job.get("dump_dir")), close_only=bool(job.get("close_only")))
+                    close_dump=bool(job.get("dump_dir")), close_only=bool(job.get("close_only")),
+                    pivot_pad=job.get("pivot_pad"), record=bool(job.get("record")))
     out = {**job, "kind": "mujoco", "seconds": round(time.time() - t0, 1)}
     dump = r.pop("close_dump", None)
+    for k in ("frames", "model_xml"):
+        if k in r:
+            out.setdefault("_heavy", {})[k] = r.pop(k)
     for k, v in r.items():
         if k == "margins":
             out.update(_flat("m_", v))

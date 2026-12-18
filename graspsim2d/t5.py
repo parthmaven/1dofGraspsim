@@ -36,6 +36,7 @@ HUB_WIDTH_MM = 60.0  # out of plane; the contact is planar, so it only sizes the
 TOUCH_N = 0.5  # N on a finger that counts as touching the case
 APPROACH_N = 1.0  # N on a gripper that ends its arm's approach
 CONTACT_N = 1e-3  # N on a finger or hub that marks its first contact in the close record
+LOADED_N = 20.0  # N (5 ms) on a finger or pivoting pad that counts as loaded, for the pad's readings
 
 
 def case_object(cfg: dict[str, Any], key: str, materials: dict[str, Material], mass: float | None = None) -> GraspObject:
@@ -114,35 +115,94 @@ def mirrored(jaw: Jaw) -> Jaw:
 class _GripperBuilder(_Builder):
     """The batch-1 finger builder with every name prefixed by its gripper."""
 
-    def __init__(self, prefix: str, *args: Any, **kw: Any):
+    def __init__(self, prefix: str, *args: Any, pivot: dict[str, Any] | None = None, **kw: Any):
         super().__init__(*args, **kw)
         self.prefix = prefix
+        self.pivot = pivot
+        self.pad_hinges: dict[str, dict[str, Any]] = {}  # finger tag: the pivoting pad's hinge, faces and geoms
 
     def finger_xml(self, side: int) -> tuple[str, float, float]:
+        """The finger's geoms and faces. With `pivot`, everything above its `split_v_mm` (finger-local) goes on the
+        pivoting pad's own body, hinged at (`u_mm`, `v_mm`) within +/-`range_deg`."""
         js = self.jaw.sides[side]
         tag = self.prefix + ("R" if side > 0 else "L")
-        out = []
+        pv = self.pivot
+        lower, upper, mass_lower, mass_upper = list(js.body_mj), [], None, []
+        if pv is not None:
+            from shapely.geometry import box as sbox
+            from .outline import _polys
+            split = float(pv["split_v_mm"])
+            lo_box, hi_box = sbox(-1e4, -1e4, 1e4, split), sbox(-1e4, split, 1e4, 1e4)
+            cut = lambda polys, b: [g for p in polys for g in _polys(p.intersection(b)) if g.area > 0.3]
+            lower, upper = cut(js.body_mj, lo_box), cut(js.body_mj, hi_box)
+            src = js.mass_mj if js.mass_mj is not None else js.body_mj
+            mass_lower, mass_upper = cut(src, lo_box), cut(src, hi_box)
+        out, pad_out = [], []
         k = 0
-        for poly in js.body_mj:
-            for piece in convex_pieces(poly):
-                c = piece.centroid
-                w = js.width_at(float(c.x))
-                verts = []
-                for u, v in np.asarray(piece.exterior.coords)[:-1]:
-                    X, Z = _p(u, v, side)
-                    verts += [X, -w * 0.5e-3, Z, X, w * 0.5e-3, Z]
-                name = f"{tag}m{k}"
-                self.assets.append(f'<mesh name="{name}" vertex="{_fmt(verts)}"/>')
-                gname = f"{tag}_body{k}"
-                out.append(f'<geom name="{gname}" type="mesh" mesh="{name}" mass="0" friction="{_fmt(self.mu_bare)} 0.005 0.0001" '
-                           f'priority="1" contype="{GRIP}" conaffinity="{OBJ | TABLE}" rgba="0.55 0.6 0.68 1"/>')
-                self.body_geoms[gname] = side
-                self.geom_depth[gname] = layer_depth(self.b1, js, float(c.x), float(c.y), w)
-                k += 1
-        mass, mom = body_mass(js, self.density)
+        for into, polys, label in ((out, lower, "body"), (pad_out, upper, "padbody")):
+            for poly in polys:
+                for piece in convex_pieces(poly):
+                    c = piece.centroid
+                    w = js.width_at(float(c.x))
+                    verts = []
+                    for u, v in np.asarray(piece.exterior.coords)[:-1]:
+                        X, Z = _p(u, v, side)
+                        verts += [X, -w * 0.5e-3, Z, X, w * 0.5e-3, Z]
+                    name = f"{tag}m{k}"
+                    self.assets.append(f'<mesh name="{name}" vertex="{_fmt(verts)}"/>')
+                    gname = f"{tag}_{label}{k}"
+                    rgba = "0.55 0.6 0.68 1" if label == "body" else "0.7 0.72 0.78 1"
+                    into.append(f'<geom name="{gname}" type="mesh" mesh="{name}" mass="0" friction="{_fmt(self.mu_bare)} 0.005 0.0001" '
+                                f'priority="1" contype="{GRIP}" conaffinity="{OBJ | TABLE}" rgba="{rgba}"/>')
+                    self.body_geoms[gname] = side
+                    self.geom_depth[gname] = layer_depth(self.b1, js, float(c.x), float(c.y), w)
+                    k += 1
+        if pv is None:
+            mass, mom = body_mass(js, self.density)
+        else:
+            mass, mom = body_mass(replace(js, body_mj=lower, mass_mj=mass_lower), self.density)
+        pad_faces = []
         for face in js.faces:
-            out.append(self.face_xml(face, side, tag))
+            mid_v = float(np.mean(face.pad.face_samples(9)[0][:, 1]))
+            if pv is not None and mid_v > float(pv["split_v_mm"]):
+                pad_faces.append(face.name)
+                pad_out.append(self.face_xml(face, side, tag))
+            else:
+                out.append(self.face_xml(face, side, tag))
+        if pv is not None:
+            out.append(self._pad_body(side, tag, pad_out, mass_upper, pad_faces))
         return "".join(out), mass, mom
+
+    def _pad_body(self, side: int, tag: str, xml: list[str], plate: list, faces: list[str]) -> str:
+        """The pivoting pad: its plate's mass (at `density_kg_m3` over `width_mm`), its faces, and the hinge at the
+        seat, whose friction the run sets each step from the pad's load."""
+        pv = self.pivot
+        rho, w = float(pv.get("density_kg_m3", 2700.0)), float(pv.get("width_mm", 120.0)) * 1e-3
+        m, mu_, mv_, I0 = 0.0, 0.0, 0.0, 0.0
+        for poly in plate:
+            a = poly.area * 1e-6
+            mi = rho * a * w
+            c = poly.centroid
+            m, mu_, mv_ = m + mi, mu_ + mi * c.x, mv_ + mi * c.y
+            b = poly.bounds
+            I0 += mi * ((b[2] - b[0]) ** 2 + (b[3] - b[1]) ** 2) * 1e-6 / 12.0
+        cu, cv = (mu_ / m, mv_ / m) if m > 0 else (float(pv["u_mm"]), float(pv["v_mm"]))
+        for poly in plate:
+            mi = rho * poly.area * 1e-6 * w
+            I0 += mi * ((poly.centroid.x - cu) ** 2 + (poly.centroid.y - cv) ** 2) * 1e-6
+        m = max(m, 1e-3)
+        CX, CZ = _p(cu, cv, side)
+        HX, HZ = _p(float(pv["u_mm"]), float(pv["v_mm"]), side)
+        rng = math.radians(float(pv.get("range_deg", 3.0)))
+        name = f"{tag}_pivot"
+        self.pad_hinges[tag] = {"joint": name, "faces": faces, "mass_kg": m, "inertia_kgm2": I0,
+                                "u_mm": float(pv["u_mm"]), "v_mm": float(pv["v_mm"])}
+        return (f'<body name="{tag}pad" pos="0 0 0" gravcomp="1">'
+                f'<joint name="{name}" type="hinge" pos="{_fmt((HX, 0, HZ))}" axis="0 {-side} 0" range="{_fmt(-rng)} {_fmt(rng)}" '
+                f'armature="{_fmt(float(pv.get("armature_kgm2", 0.0)))}" damping="0" frictionloss="0" '
+                f'solreffriction="{_fmt(2 * self.dt)} 1" solimpfriction="0.999 0.9999 0.001 0.5 2"/>'
+                f'<inertial pos="{_fmt((CX, 0, CZ))}" mass="{_fmt(m)}" diaginertia="{_fmt((max(I0, 1e-7),) * 3)}"/>'
+                f'{"".join(xml)}</body>')
 
 
 def hub_region(sc: Scenario):
@@ -252,7 +312,8 @@ def simulate_t5(jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict[str, Any], *
                 brake: float = 30.0, stop_g: float | None = None, cut_before_stop: bool = False,
                 power_s: float | None = None, shake_g: float | None = None, hub_contact: bool = True,
                 approach: str = "close", hold: str = "servo", record: bool = False,
-                close_dump: bool = False, close_only: bool = False) -> dict[str, Any]:
+                close_dump: bool = False, close_only: bool = False,
+                pivot_pad: dict[str, Any] | None = None) -> dict[str, Any]:
     """One T5 run. `com_offset` (fraction of W) moves the centre of mass toward gripper A, the +x gripper, which
     the stop also loads. `squeeze` is N per side; `bare_mu` replaces the bare printed finger's friction on the
     case; `brake` is N m per gripper; `stop_g=0` leaves out the stop. `hub_contact=False` releases the hub once
@@ -269,7 +330,12 @@ def simulate_t5(jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict[str, Any], *
 
     `close_only` stops the run at the end of the squeeze and returns the close alone: the close window, the first
     contacts and the drive's record, with nothing rated. Nothing before the squeeze's end depends on the stop, the
-    cut or the timeline, so it matches the close of every run of the same case and position."""
+    cut or the timeline, so it matches the close of every run of the same case and position.
+
+    `pivot_pad` hinges each finger's pad on its seat (appendix F's pivoting pad, the in-plane half of its ball seat):
+    `split_v_mm` (finger-local; everything above it is the pad), the hinge at (`u_mm`, `v_mm`), `range_deg` either
+    way, and friction `mu` x the pad's load x `r_mm`, plus `preload_N` x `mu` x `r_mm`, set each step from the pad's
+    contact force. Optional: `density_kg_m3` and `width_mm` for the plate's mass, `armature_kgm2`."""
     if approach not in ("close", "seated") or hold not in ("servo", "stops", "thumb_stop"):
         raise ValueError(f"unknown T5 approach {approach!r} or hold {hold!r}")
     cfg = b1.get("t5", {}) or {}
@@ -292,7 +358,8 @@ def simulate_t5(jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict[str, Any], *
     shake_g = float((b1.get("shake_g") or {}).get("T5", 0.25)) if shake_g is None else shake_g
     if bare_mu is not None:
         case = replace(case, material=replace(case.material, bare_friction=bare_mu / friction_scale))
-    if preset < jaw.phi_meet + math.radians(30.0):
+    # A jaw whose pads meet well open (set L's, at 36 deg) still reaches the L if its stroke ends at the L's angle.
+    if preset < min(jaw.phi_meet + math.radians(30.0), l_angle - 1e-9):
         return {"ok": False, "reason": f"the stroke ends at {math.degrees(jaw.phi_max):.1f} deg, short of the L"}
 
     region = hub_region(sc)
@@ -304,6 +371,7 @@ def simulate_t5(jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict[str, Any], *
     k_servo = float(sc.sim.get("servo_kp", 2.0e6))
     kv_carr = 2 * math.sqrt(k_servo * (2.0 + 1.2 + m))
     kv_arm = 2 * math.sqrt(k_servo * (0.6 + m / 2))
+    kept_xml: dict[str, str] = {}
 
     def build(dx: float, dz: float):
         """The model with each arm `dx` further out and `dz` higher than the hub-at-the-corner start."""
@@ -312,7 +380,8 @@ def simulate_t5(jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict[str, Any], *
         assets: list[str] = []
         hub_names: dict[str, list[str]] = {}
         for g, sgn, jw in (("A", 1.0, jaw), ("B", -1.0, mirrored(jaw))):
-            b = _GripperBuilder(g, jw, case, sc, b1, 0.0, {1: preset, -1: preset}, friction_scale, 1.0, 0.0)
+            b = _GripperBuilder(g, jw, case, sc, b1, 0.0, {1: preset, -1: preset}, friction_scale, 1.0, 0.0,
+                                pivot=pivot_pad)
             builders[g] = b
             fingers = []
             for side in (1, -1):
@@ -386,6 +455,7 @@ def simulate_t5(jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict[str, Any], *
 </mujoco>"""
         model = mujoco.MjModel.from_xml_string(xml)
         model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_AUTORESET)
+        kept_xml["xml"] = xml
         return model, builders, hub_names
 
     model, builders, hub_names = build(0.0, 0.0)
@@ -395,7 +465,9 @@ def simulate_t5(jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict[str, Any], *
     data = mujoco.MjData(model)
     res = _run_t5(model, data, jaw, case, sc, b1, cfg, builders, hub_names, preset, squeeze, stop_g, cut_before_stop,
                   power_s, shake_g, brake, k_servo, com_offset, hub_contact, record, approach, hold, stop_phi, close_dump,
-                  close_only)
+                  close_only, pivot_pad)
+    if record:
+        res["model_xml"] = kept_xml["xml"]
     res.update(approach=approach, hold=hold, shake_g=shake_g, preset_deg=math.degrees(preset),
                stop_deg_jaw=math.degrees(stop_phi), stop_type=jaw.stop_type or "",
                start_out_mm=dx * 1e3, start_down_mm=-dz * 1e3)
@@ -475,7 +547,7 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
             preset: float, squeeze: float, stop_g: float, cut_before_stop: bool, power_s: float, shake_g: float,
             brake: float, k_servo: float, com_offset: float, hub_contact: bool, record: bool,
             approach: str = "close", hold: str = "servo", stop_phi: float | None = None,
-            close_dump: bool = False, close_only: bool = False) -> dict[str, Any]:
+            close_dump: bool = False, close_only: bool = False, pivot_pad: dict[str, Any] | None = None) -> dict[str, Any]:
     name = lambda kind, n: mujoco.mj_name2id(model, kind, n)
     jid = lambda n: name(mujoco.mjtObj.mjOBJ_JOINT, n)
     gid = lambda n: name(mujoco.mjtObj.mjOBJ_GEOM, n)
@@ -515,6 +587,27 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
             g_el[i] = len(els)
             els.append((gi, g_part[i], e, i))
     n_el = len(els)
+    # The pivoting pads: each finger's hinge, its dof, and the geoms on its body (plate pieces and face elements).
+    pads: dict[str, dict[str, Any]] = {}
+    g_pad = np.full(ng, -1, dtype=int)
+    for g in G_:
+        for f in fingers[g].values():
+            h = builders[g].pad_hinges.get(f)
+            if h is None:
+                continue
+            k = len(pads)
+            j = jid(h["joint"])
+            pads[f] = {"k": k, "jid": j, "q": int(model.jnt_qposadr[j]), "v": int(model.jnt_dofadr[j]),
+                       "range": float(model.jnt_range[j, 1]), **h}
+            pb = name(mujoco.mjtObj.mjOBJ_BODY, f"{f}pad")
+            g_pad[model.geom_bodyid == pb] = k
+            for _, _, e, i in els:
+                if e.face in h["faces"] and e.geom.startswith(f + "_"):
+                    g_pad[i] = k
+    pad_of = {p["k"]: f for f, p in pads.items()}
+    pv_mu = float((pivot_pad or {}).get("mu", 0.0))
+    pv_r = float((pivot_pad or {}).get("r_mm", 15.0)) * 1e-3
+    pv_pre = float((pivot_pad or {}).get("preload_N", 0.0))
     el_gp = np.array([gi * 2 + p for gi, p, _, _ in els], dtype=int)
     el_area = np.array([e.area for _, _, e, _ in els])
     el_grip = np.array([e.kind != "bare" for _, _, e, _ in els])
@@ -623,9 +716,22 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
         """Per finger: force, opening moment about its pivot, normal load and load-weighted distance from the
         pivot; per gripper: hub force; per element: load from its spring, or from contact at its stop."""
         out = {"F": {}, "M": {}, "N": {}, "r": {}, "hub": {}, "deck": 0.0, "span": {}, "zc": {}, "zmin": {}, "zmax": {},
-               "pen_hub": {g: 0.0 for g in G_}, "pen_finger": {g: 0.0 for g in G_}}
+               "pen_hub": {g: 0.0 for g in G_}, "pen_finger": {g: 0.0 for g in G_},
+               "pad_F": {f: 0.0 for f in pads}, "pad_N": {f: 0.0 for f in pads}, "pad_M": {f: 0.0 for f in pads}}
         Fc = np.zeros(n_el)
         c = case_contacts()
+        if c is not None and pads:
+            other, f_part, pos, fn, _ = c
+            kk = g_pad[other]
+            for k_ in np.unique(kk[kk >= 0]):
+                f = pad_of[int(k_)]
+                s = kk == k_
+                anc = data.xanchor[pads[f]["jid"]]
+                r_ = pos[s] - anc
+                Fv = f_part[s].sum(axis=0)
+                out["pad_F"][f] = float(np.linalg.norm(Fv[[0, 2]]))
+                out["pad_N"][f] = float(np.abs(fn[s]).sum())
+                out["pad_M"][f] = float((r_[:, 2] * f_part[s][:, 0] - r_[:, 0] * f_part[s][:, 2]).sum())
         for gi, g in enumerate(G_):
             out["hub"][g] = np.zeros(3)
             for part, f in ((0, fingers[g]["out"]), (1, fingers[g]["thumb"])):
@@ -968,6 +1074,20 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
     })
     for k in ("span", "zc", "zmin", "zmax", "stop_load"):
         stats["hold"][k] = {f: [] for f in body_of}
+    pstat = {f: {"tilt_max": 0.0, "tilt_max_phase": "", "tilt_max_s": math.nan, "at_stop_s": 0.0, "at_stop_phases": set(),
+                 "F_max": 0.0, "F_max_phase": "", "fric_max": 0.0, "tilt_max_tl": 0.0, "tilt_stop_max": 0.0,
+                 "cop_max_mm": 0.0, "cop_max_phase": "", "bufF": collections.deque(maxlen=n5),
+                 "bufM": collections.deque(maxlen=n5), "el_kPa": 0.0, "el_kPa_phase": "", "el_kPa_u": math.nan,
+                 "el_kPa_F": math.nan,
+                 "els": np.array([ix for ix, (_, _, e, gi) in enumerate(els) if g_pad[gi] == p["k"] and e.kind == "pad"],
+                                 dtype=int)}
+             for f, p in pads.items()}
+    p_ring, p_sum, p_fill = np.zeros((n5, n_el)), np.zeros(n_el), 0
+    # A finger whose 5 ms load passes LOADED_N is on its stop while its angle stays at the stop's.
+    off_loaded = {f: (0.0, "") for f in body_of}
+    n_buf = {f: collections.deque(maxlen=n5) for f in body_of}
+    frames: dict[str, list] = {"t": [], "phase": [], "qpos": [], "Fe": []}
+    frame_s = float((pivot_pad or {}).get("frame_s", 0.002))
     capped = {g: False for g in G_}
     cap_s = {g: 0.0 for g in G_}
     cap_phase = {g: "" for g in G_}
@@ -1051,6 +1171,60 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
         t = data.time
         ms = measure()
         ph_now = phase if tl is None else tl.phase(t)
+        if pads:
+            # 5 ms averages, as every T5 load is read: each element's load, each pad's load and moment about its
+            # hinge, each finger's load. Single steps carry the contact's chatter.
+            k5 = p_fill % n5
+            p_sum += ms["Fe"] - p_ring[k5]
+            p_ring[k5] = ms["Fe"]
+            p_fill += 1
+            p_full = p_fill >= n5
+        for f, p in pads.items():
+            Fp = ms["pad_F"][f]
+            model.dof_frictionloss[p["v"]] = pv_mu * (Fp + pv_pre) * pv_r
+            q = math.degrees(float(data.qpos[p["q"]]))
+            st = pstat[f]
+            on = math.isfinite(t_first)
+            if on and abs(q) > st["tilt_max"]:
+                st["tilt_max"], st["tilt_max_phase"], st["tilt_max_s"] = abs(q), ph_now, t
+            if on and abs(q) >= math.degrees(p["range"]) - 0.01:
+                st["at_stop_s"] += dt
+                st["at_stop_phases"].add(ph_now)
+            st["fric_max"] = max(st["fric_max"], pv_mu * (Fp + pv_pre) * pv_r)
+            st["bufF"].append(Fp)
+            st["bufM"].append(ms["pad_M"][f])
+            if len(st["bufF"]) == n5 and on:
+                F5, M5 = sum(st["bufF"]) / n5, sum(st["bufM"]) / n5
+                if F5 > st["F_max"]:
+                    st["F_max"], st["F_max_phase"] = F5, ph_now
+                if F5 > LOADED_N:
+                    off = abs(M5) / F5 * 1e3
+                    if off > st["cop_max_mm"]:
+                        st["cop_max_mm"], st["cop_max_phase"] = off, ph_now
+                if p_full:
+                    pk = p_sum[st["els"]] / n5 / el_area[st["els"]]
+                    j_ = int(np.argmax(pk))
+                    if pk[j_] > st["el_kPa"] * 1e3:
+                        e_ = els[int(st["els"][j_])][2]
+                        st["el_kPa"], st["el_kPa_phase"], st["el_kPa_u"] = float(pk[j_]) / 1e3, ph_now, float(e_.u)
+                        st["el_kPa_F"] = float(F5)
+            if tl is not None:
+                st["tilt_max_tl"] = max(st["tilt_max_tl"], abs(q))
+                if ph_now == "stop":
+                    st["tilt_stop_max"] = max(st["tilt_stop_max"], abs(q))
+        if pads:
+            for f in body_of:
+                nb = n_buf[f]
+                nb.append(ms["N"][f])
+                if tl is not None and len(nb) == n5 and sum(nb) / n5 > LOADED_N:
+                    off = math.degrees(stop_phi - float(data.qpos[q_f[f]]))
+                    if off > off_loaded[f][0]:
+                        off_loaded[f] = (off, ph_now)
+        if record and pivot_pad is not None and (not frames["t"] or t - frames["t"][-1] >= frame_s - 1e-9):
+            frames["t"].append(t)
+            frames["phase"].append(ph_now)
+            frames["qpos"].append(data.qpos.astype(np.float32).copy())
+            frames["Fe"].append(ms["Fe"].astype(np.float32).copy())
         for g in G_:
             if capped[g]:
                 cap_s[g] += dt
@@ -1296,6 +1470,11 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
     def mean(v):
         return float(np.mean(v)) if len(v) else math.nan
 
+    def frames_result() -> dict[str, Any]:
+        return {"t": np.asarray(frames["t"]), "phase": frames["phase"], "qpos": np.asarray(frames["qpos"]),
+                "Fe": np.asarray(frames["Fe"]), "el_area": el_area, "el_geom": [e.geom for _, _, e, _ in els],
+                "pad_joints": {f: p["joint"] for f, p in pads.items()}}
+
     def peak_at(f):
         """Where a finger's peak element pressure was: the element, its load, its distance from the pivot, the phase."""
         if stats["peak_at"][f] is None:
@@ -1347,6 +1526,8 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
             res.update(close_fields(g))
         res.update(close_only=True, thumb_limit_kPa=case.material.allow_pressure / 1e3, supported=None, passed=None,
                    score=None, limiting="", margins={})
+        if record and pads:
+            res["frames"] = frames_result()
         if close_dump:
             res["close_dump"] = dump_result()
         return res
@@ -1431,6 +1612,37 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
                 "power_tilt_deg": stats["power_tilt"], "slip_all_mm": stats["slip_all"] * 1e3,
                 "print_slip_mm": stats["print_slip"] * 1e3, "failed_at_g": stats["failed_at_g"],
                 "power_cut_held": (not dropped_in) and not unstable and stats["power_slip"] < DROP})
+    if pads:
+        for g in G_:
+            for part, f in (("out", fingers[g]["out"]), ("thumb", fingers[g]["thumb"])):
+                st = pstat.get(f)
+                if st is None:
+                    continue
+                res.update({f"{g}_{part}_pad_tilt_max_deg": st["tilt_max"], f"{g}_{part}_pad_tilt_max_phase": st["tilt_max_phase"],
+                            f"{g}_{part}_pad_tilt_timeline_deg": st["tilt_max_tl"],
+                            f"{g}_{part}_pad_tilt_stop_deg": st["tilt_stop_max"],
+                            f"{g}_{part}_pad_tilt_end_deg": math.degrees(float(data.qpos[pads[f]["q"]])),
+                            f"{g}_{part}_pad_at_stop_s": st["at_stop_s"],
+                            f"{g}_{part}_pad_at_stop_phases": ", ".join(sorted(st["at_stop_phases"])),
+                            f"{g}_{part}_pad_load_5ms_N": st["F_max"], f"{g}_{part}_pad_load_5ms_phase": st["F_max_phase"],
+                            f"{g}_{part}_pad_el_5ms_kPa": st["el_kPa"], f"{g}_{part}_pad_el_5ms_phase": st["el_kPa_phase"],
+                            f"{g}_{part}_pad_el_5ms_u_mm": st["el_kPa_u"], f"{g}_{part}_pad_el_5ms_load_N": st["el_kPa_F"],
+                            f"{g}_{part}_pad_friction_max_Nm": st["fric_max"],
+                            f"{g}_{part}_pad_cop_max_mm": st["cop_max_mm"], f"{g}_{part}_pad_cop_max_phase": st["cop_max_phase"]})
+        for g in G_:
+            for part, f in (("out", fingers[g]["out"]), ("thumb", fingers[g]["thumb"])):
+                res[f"{g}_{part}_off_stop_loaded_deg"], res[f"{g}_{part}_off_stop_loaded_phase"] = off_loaded[f]
+        any_p = next(iter(pads.values()))
+        res.update(pad_el_5ms_kPa=max(s["el_kPa"] for s in pstat.values()),
+                   pad_cop_max_mm=max(s["cop_max_mm"] for s in pstat.values()),
+                   pad_tilt_max_deg=max(s["tilt_max"] for s in pstat.values()),
+                   pad_at_stop_s=max(s["at_stop_s"] for s in pstat.values()),
+                   pad_range_deg=math.degrees(any_p["range"]), pad_mu=pv_mu, pad_r_mm=pv_r * 1e3, pad_preload_N=pv_pre,
+                   pad_hinge_u_mm=any_p["u_mm"], pad_hinge_v_mm=any_p["v_mm"], pad_mass_kg=any_p["mass_kg"],
+                   pad_inertia_kgm2=any_p["inertia_kgm2"],
+                   off_stop_loaded_max_deg=max(v[0] for v in off_loaded.values()), stop_deg_per_finger=math.degrees(stop_phi))
+        if record:
+            res["frames"] = frames_result()
     thumb_lim = case.material.allow_pressure / 1e3
     thumb = max(res["A_thumb_kPa"], res["B_thumb_kPa"])
     res["thumb_limit_kPa"] = thumb_lim
