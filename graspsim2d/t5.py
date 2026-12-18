@@ -1093,7 +1093,8 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
                  "bufM": collections.deque(maxlen=n5), "el_kPa": 0.0, "el_kPa_phase": "", "el_kPa_u": math.nan,
                  "el_kPa_F": math.nan, "x_prev": None, "v_prev": None,
                  "a1": collections.deque(maxlen=max(1, int(round(1e-3 / dt)))), "a5": collections.deque(maxlen=n5),
-                 "acc1": (0.0, ""), "acc5": (0.0, ""), "acc1_app": 0.0, "acc5_app": 0.0,
+                 "acc1": (0.0, "", math.nan), "acc5": (0.0, "", math.nan), "acc1_app": (0.0, math.nan),
+                 "acc5_app": (0.0, math.nan),
                  "els": np.array([ix for ix, (_, _, e, gi) in enumerate(els) if g_pad[gi] == p["k"] and e.kind == "pad"],
                                  dtype=int)}
              for f, p in pads.items()}
@@ -1219,14 +1220,15 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
                     a_t = float((v_ - st["v_prev"]) @ tw) / dt / G
                     st["a1"].append(a_t)
                     st["a5"].append(a_t)
-                    unloaded = not st["bufF"] or sum(st["bufF"]) / len(st["bufF"]) < LOADED_N
+                    # Free of the case for the last 5 ms: the motion the preload's friction alone must hold.
+                    free = Fp == 0.0 and (not st["bufF"] or max(st["bufF"]) == 0.0)
                     for key, buf in (("acc1", st["a1"]), ("acc5", st["a5"])):
-                        if len(buf) == buf.maxlen and unloaded:
+                        if len(buf) == buf.maxlen and free:
                             a_m = abs(sum(buf) / buf.maxlen)
                             if a_m > st[key][0]:
-                                st[key] = (a_m, ph_now)
-                            if ph_now == "approach" and a_m > st[key + "_app"]:
-                                st[key + "_app"] = a_m
+                                st[key] = (a_m, ph_now, t)
+                            if ph_now == "approach" and a_m > st[key + "_app"][0]:
+                                st[key + "_app"] = (a_m, t)
                 st["v_prev"] = v_
             st["x_prev"] = x_
             st["bufF"].append(Fp)
@@ -1537,8 +1539,9 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
                             f"{g}_{part}_pad_friction_max_Nm": st["fric_max"],
                             f"{g}_{part}_pad_acc_1ms_g": st["acc1"][0], f"{g}_{part}_pad_acc_1ms_phase": st["acc1"][1],
                             f"{g}_{part}_pad_acc_5ms_g": st["acc5"][0], f"{g}_{part}_pad_acc_5ms_phase": st["acc5"][1],
-                            f"{g}_{part}_pad_acc_approach_1ms_g": st["acc1_app"],
-                            f"{g}_{part}_pad_acc_approach_5ms_g": st["acc5_app"],
+                            f"{g}_{part}_pad_acc_approach_1ms_g": st["acc1_app"][0], f"{g}_{part}_pad_acc_approach_1ms_at_s": st["acc1_app"][1],
+                            f"{g}_{part}_pad_acc_approach_5ms_g": st["acc5_app"][0], f"{g}_{part}_pad_acc_approach_5ms_at_s": st["acc5_app"][1],
+                            f"{g}_{part}_pad_acc_1ms_at_s": st["acc1"][2], f"{g}_{part}_pad_acc_5ms_at_s": st["acc5"][2],
                             f"{g}_{part}_pad_cop_max_mm": st["cop_max_mm"], f"{g}_{part}_pad_cop_max_phase": st["cop_max_phase"]})
         for g in G_:
             for part, f in (("out", fingers[g]["out"]), ("thumb", fingers[g]["thumb"])):
@@ -1552,10 +1555,10 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
                    pad_hinge_u_mm=any_p["u_mm"], pad_hinge_v_mm=any_p["v_mm"], pad_mass_kg=any_p["mass_kg"],
                    pad_inertia_kgm2=any_p["inertia_kgm2"],
                    off_stop_loaded_max_deg=max(v[0] for v in off_loaded.values()), stop_deg_per_finger=math.degrees(stop_phi))
-        res.update(pad_acc_approach_1ms_g=max(s["acc1_app"] for s in pstat.values()),
-                   pad_acc_approach_5ms_g=max(s["acc5_app"] for s in pstat.values()),
-                   pad_acc_unloaded_1ms_g=max(s["acc1"][0] for s in pstat.values()),
-                   pad_acc_unloaded_5ms_g=max(s["acc5"][0] for s in pstat.values()),
+        res.update(pad_acc_approach_1ms_g=max(s["acc1_app"][0] for s in pstat.values()),
+                   pad_acc_approach_5ms_g=max(s["acc5_app"][0] for s in pstat.values()),
+                   pad_acc_free_1ms_g=max(s["acc1"][0] for s in pstat.values()),
+                   pad_acc_free_5ms_g=max(s["acc5"][0] for s in pstat.values()),
                    pad_tilt0_deg=float((pivot_pad or {}).get("tilt0_deg", 0.0)),
                    **{f"{g}_mesh_5ms_Nm": mesh5[g][0] for g in G_}, **{f"{g}_mesh_5ms_phase": mesh5[g][1] for g in G_},
                    mesh_5ms_Nm=max(mesh5[g][0] for g in G_))
