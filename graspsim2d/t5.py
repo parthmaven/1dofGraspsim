@@ -895,7 +895,7 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
             d_rows.append(row)
         else:
             d_pre.append(row)
-        if math.isfinite(t_sq_end) and t > t_sq_end + d_margin:
+        if math.isfinite(t_sq_end) and t > tl.t_stop_end + d_margin:
             d_state["done"] = True
 
     def dump_result() -> dict[str, Any]:
