@@ -332,8 +332,7 @@ def simulate_t5(jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict[str, Any], *
     `approach="seated"` is revision 2.13's stop-seated cradle: the jaw stays on its stops and skips the closing
     step. `hold` is what holds the opening once the jaw has closed or seated: "servo" (the drive's position servo),
     "stops" (each finger on its own stop, the gear coupling released) or "thumb_stop" (the outside finger's stop
-    removed, so its moment crosses the mesh to the thumb's) or "stops_geared" (both stops, the gear coupling kept, so
-    the mesh carries whatever the stops don't: `{g}_mesh_5ms_Nm`); with the stops the drive is off, on gear friction.
+    removed, so its moment crosses the mesh to the thumb's); with the stops the drive is off, on gear friction.
 
     `close_dump` adds `close_dump` to the result: each contact's samples from the run's first contact through the end
     of the squeeze, each finger's and hub's speed at its first contact and the drive torque. It reads the run without
@@ -346,8 +345,11 @@ def simulate_t5(jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict[str, Any], *
     `pivot_pad` hinges each finger's pad on its seat (appendix F's pivoting pad, the in-plane half of its ball seat):
     `split_v_mm` (finger-local; everything above it is the pad), the hinge at (`u_mm`, `v_mm`), `range_deg` either
     way, and friction `mu` x the pad's load x `r_mm`, plus `preload_N` x `mu` x `r_mm`, set each step from the pad's
-    contact force. Optional: `density_kg_m3` and `width_mm` for the plate's mass, `armature_kgm2`."""
-    if approach not in ("close", "seated") or hold not in ("servo", "stops", "stops_geared", "thumb_stop"):
+    contact force. Optional: `density_kg_m3` and `width_mm` for the plate's mass, `armature_kgm2`; or `mass_kg` for the
+    whole pad, its centre of mass `com_behind_mm` behind the seat's centre (`seat_u_mm`, `seat_v_mm`, by default the
+    hinge), under gravity unless `gravity` is false; `tilt0_deg` starts every pad at that tilt. The rows read each pad's
+    acceleration along its face while it is free of the case (`pad_acc_*`)."""
+    if approach not in ("close", "seated") or hold not in ("servo", "stops", "thumb_stop"):
         raise ValueError(f"unknown T5 approach {approach!r} or hold {hold!r}")
     cfg = b1.get("t5", {}) or {}
     W, H, D = case.thickness, case.height, case.width
@@ -1102,8 +1104,6 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
     # A finger whose 5 ms load passes LOADED_N is on its stop while its angle stays at the stop's.
     off_loaded = {f: (0.0, "") for f in body_of}
     n_buf = {f: collections.deque(maxlen=n5) for f in body_of}
-    mesh5 = {g: (0.0, "") for g in G_}
-    mesh_buf = {g: collections.deque(maxlen=n5) for g in G_}
     frames: dict[str, list] = {"t": [], "phase": [], "qpos": [], "Fe": []}
     frame_s = float((pivot_pad or {}).get("frame_s", 0.002))
     capped = {g: False for g in G_}
@@ -1145,8 +1145,6 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
             for g in G_:
                 if hold == "stops":
                     data.eq_active[eq_gear[g]] = 0
-                elif hold == "stops_geared":
-                    pass
                 else:
                     model.jnt_range[j_f[fingers[g]["out"]], 1] = stop_phi + 0.6
 
@@ -1260,14 +1258,6 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
                     off = math.degrees(stop_phi - float(data.qpos[q_f[f]]))
                     if off > off_loaded[f][0]:
                         off_loaded[f] = (off, ph_now)
-            if stops_on and hold == "stops_geared":
-                ne = data.nefc
-                eqs = data.efc_type[:ne] == int(mujoco.mjtConstraint.mjCNSTR_EQUALITY)
-                for g in G_:
-                    mb = mesh_buf[g]
-                    mb.append(float(np.abs(data.efc_force[:ne][eqs & (data.efc_id[:ne] == eq_gear[g])]).sum()))
-                    if len(mb) == n5 and sum(mb) / n5 > mesh5[g][0]:
-                        mesh5[g] = (sum(mb) / n5, ph_now)
         if record and pivot_pad is not None and (not frames["t"] or t - frames["t"][-1] >= frame_s - 1e-9):
             frames["t"].append(t)
             frames["phase"].append(ph_now)
@@ -1559,9 +1549,7 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
                    pad_acc_approach_5ms_g=max(s["acc5_app"][0] for s in pstat.values()),
                    pad_acc_free_1ms_g=max(s["acc1"][0] for s in pstat.values()),
                    pad_acc_free_5ms_g=max(s["acc5"][0] for s in pstat.values()),
-                   pad_tilt0_deg=float((pivot_pad or {}).get("tilt0_deg", 0.0)),
-                   **{f"{g}_mesh_5ms_Nm": mesh5[g][0] for g in G_}, **{f"{g}_mesh_5ms_phase": mesh5[g][1] for g in G_},
-                   mesh_5ms_Nm=max(mesh5[g][0] for g in G_))
+                   pad_tilt0_deg=float((pivot_pad or {}).get("tilt0_deg", 0.0)))
         if record:
             res["frames"] = frames_result()
 
