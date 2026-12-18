@@ -323,7 +323,7 @@ def simulate_t5(jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict[str, Any], *
                 power_s: float | None = None, shake_g: float | None = None, hub_contact: bool = True,
                 approach: str = "close", hold: str = "servo", record: bool = False,
                 close_dump: bool = False, close_only: bool = False,
-                pivot_pad: dict[str, Any] | None = None) -> dict[str, Any]:
+                pivot_pad: dict[str, Any] | None = None, approach_push_N: float | None = None) -> dict[str, Any]:
     """One T5 run. `com_offset` (fraction of W) moves the centre of mass toward gripper A, the +x gripper, which
     the stop also loads. `squeeze` is N per side; `bare_mu` replaces the bare printed finger's friction on the
     case; `brake` is N m per gripper; `stop_g=0` leaves out the stop. `hub_contact=False` releases the hub once
@@ -478,7 +478,7 @@ def simulate_t5(jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict[str, Any], *
     data = mujoco.MjData(model)
     res = _run_t5(model, data, jaw, case, sc, b1, cfg, builders, hub_names, preset, squeeze, stop_g, cut_before_stop,
                   power_s, shake_g, brake, k_servo, com_offset, hub_contact, record, approach, hold, stop_phi, close_dump,
-                  close_only, pivot_pad)
+                  close_only, pivot_pad, approach_push_N)
     if record:
         res["model_xml"] = kept_xml["xml"]
     res.update(approach=approach, hold=hold, shake_g=shake_g, preset_deg=math.degrees(preset),
@@ -560,7 +560,8 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
             preset: float, squeeze: float, stop_g: float, cut_before_stop: bool, power_s: float, shake_g: float,
             brake: float, k_servo: float, com_offset: float, hub_contact: bool, record: bool,
             approach: str = "close", hold: str = "servo", stop_phi: float | None = None,
-            close_dump: bool = False, close_only: bool = False, pivot_pad: dict[str, Any] | None = None) -> dict[str, Any]:
+            close_dump: bool = False, close_only: bool = False, pivot_pad: dict[str, Any] | None = None,
+            approach_push_N: float | None = None) -> dict[str, Any]:
     name = lambda kind, n: mujoco.mj_name2id(model, kind, n)
     jid = lambda n: name(mujoco.mjtObj.mjOBJ_JOINT, n)
     gid = lambda n: name(mujoco.mjtObj.mjOBJ_GEOM, n)
@@ -1066,6 +1067,13 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
     unstable, unstable_s = False, math.nan
     dropped_in = ""
     t_limit = app / v_app + 2.0
+    # `approach_push_N`: past first touch each arm goes over to force control and pushes until its thumb's 5 ms load
+    # reaches 0.95 of it (a force-controlled arm on the wrist sensor), or for at most `push_max_s`, then holds there.
+    push_N = float(approach_push_N or 0.0)
+    push_max_s = 1.0
+    push_t0 = {g: None for g in G_}
+    push_buf = {g: collections.deque(maxlen=n5) for g in G_}
+    push_out = {g: {} for g in G_}
     rec = {k: [] for k in ("t", "phase", "cz", "cth", "tauA", "tauB", "MAo", "MAt", "MBo", "MBt", "hubA", "hubB")} if record else {}
     stats: dict[str, Any] = {
         "hold": {"tau": {g: [] for g in G_}, "M": {f: [] for g in G_ for f in fingers[g].values()},
@@ -1315,9 +1323,30 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
             window(t, "squeeze" if tl is None else tl.phase(t), ms)
         if phase == "approach":
             for g in G_:
-                if not arm_done[g] and load[g] > APPROACH_N:
-                    arm_done[g] = True
-                    data.ctrl[a_pos[g]] = float(data.qpos[q_arm[g]])
+                if arm_done[g]:
+                    continue
+                if push_t0[g] is None and load[g] > APPROACH_N:
+                    if push_N <= 0.0:
+                        arm_done[g] = True
+                        data.ctrl[a_pos[g]] = float(data.qpos[q_arm[g]])
+                        continue
+                    push_t0[g] = t
+                    push_out[g] = {"x0": float(data.qpos[q_arm[g]])}
+                    model.actuator_gainprm[a_pos[g], 0] = 0.0
+                    model.actuator_biasprm[a_pos[g], 1] = 0.0
+                if push_t0[g] is not None:
+                    push_buf[g].append(float(ms["N"][fingers[g]["thumb"]]))
+                    data.ctrl[a_frc[g]] = inward[g] * push_N * min((t - push_t0[g]) / 0.1, 1.0)
+                    avg = sum(push_buf[g]) / len(push_buf[g])
+                    reached = len(push_buf[g]) == n5 and avg >= 0.95 * push_N
+                    if reached or t - push_t0[g] > push_max_s:
+                        model.actuator_gainprm[a_pos[g], 0] = k_servo
+                        model.actuator_biasprm[a_pos[g], 1] = -k_servo
+                        data.ctrl[a_pos[g]] = float(data.qpos[q_arm[g]])
+                        data.ctrl[a_frc[g]] = 0.0
+                        arm_done[g] = True
+                        push_out[g].update(s=t - push_t0[g], thumb_N=avg, reached=bool(reached),
+                                           travel_mm=abs(float(data.qpos[q_arm[g]]) - push_out[g]["x0"]) * 1e3)
             if all(arm_done.values()):
                 phase, t_app_end = "close", t
                 if close_friction > 0.0 and approach != "seated":
@@ -1550,6 +1579,11 @@ def _run_t5(model, data, jaw: Jaw, case: GraspObject, sc: Scenario, b1: dict, cf
                    pad_acc_free_1ms_g=max(s["acc1"][0] for s in pstat.values()),
                    pad_acc_free_5ms_g=max(s["acc5"][0] for s in pstat.values()),
                    pad_tilt0_deg=float((pivot_pad or {}).get("tilt0_deg", 0.0)))
+        res["approach_push_N"] = push_N
+        for g in G_:
+            for k, v in push_out[g].items():
+                if k != "x0":
+                    res[f"{g}_push_{k}"] = v
         if record:
             res["frames"] = frames_result()
 
