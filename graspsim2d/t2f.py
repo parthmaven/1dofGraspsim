@@ -85,23 +85,39 @@ def simulate_t2f(box: GraspObject, gap: float | tuple[float, float] = 1.3, *, mu
                  trigger: float = 4.5, stop_mm: float = 2.0, clear: float = 3.0, ramp: float = 1.0,
                  descend: float = 0.05, shelf_mu: float = 0.35, carton_mu: float = 0.4, dt: float = 5e-5,
                  contact_tc: float = 5e-4, sides: tuple[str, str] = ("box", "box"), wall_k: float = 4.0,
-                 wall_t: float = 4.0, open_aim_gap: float = 1.3, record: bool = False) -> dict[str, Any]:
+                 wall_t: float = 4.0, open_aim_gap: float = 1.3, wall_r: float = 0.0, side_friction_N: float = 0.0,
+                 place: dict | None = None, record: bool = False) -> dict[str, Any]:
     """One run. Lengths in mm; `gap` and `blocked` are (R, L) or one value for both; `blocked` None leaves that
     neighbour free (no next box). `sides` (R, L) puts a "box" beside the target, a case "wall" (`wall_t` thick, as
     tall as the box, its top `wall_k` N/mm stiff sideways, square-edged), or leaves the side "open", the space a
-    previous pick left, where the arm aims the nose as for an `open_aim_gap` gap."""
+    previous pick left, where the arm aims the nose as for an `open_aim_gap` gap. `wall_r` (mm) rounds the wall's
+    box-facing top corner. `side_friction_N` puts friction loss on the target's slides (N) and hinge (N times half its
+    height), for its printed faces on the end wall and its row neighbour out of the plane.
+
+    `place` runs SIM's placing mode instead of a pick: the target hangs in the hand, closed at `squeeze` N a side with the
+    noses `entry` mm below its top, its bottom `place["start_mm"]` (20) above the case floor; `gap` is then the slot's
+    clearance a side, and `lateral` moves the slot, not the box. The hand descends to `place["past_mm"]` (1) past the
+    seat with the usual trigger and stop. Seated is the box's bottom within `place["seat_mm"]` (0.5) of the floor with
+    both feelers on their lower stops; the squeeze then falls to zero over 0.1 s, the blades hold where they are, and the
+    hand lifts 50 mm over 0.5 s and holds 0.5 s."""
     gR, gL = (gap, gap) if not isinstance(gap, (tuple, list)) else gap
     bR, bL = (blocked, blocked) if not isinstance(blocked, (tuple, list)) else blocked
     T, W, H = box.thickness, box.width, box.height
     m, I = box.mass, max(box.inertia, 1e-7)
     com_z = H / 2 - box.com_below_top
-    xl = lateral * 1e-3
+    placing = place is not None
+    place = {"start_mm": 20.0, "past_mm": 1.0, "seat_mm": 0.5, **(place or {})}
+    xl = 0.0 if placing else lateral * 1e-3
+    xs = lateral * 1e-3 if placing else xl  # the slot's (the neighbours' and walls') reference
     r_e = edge_r * 1e-3
+    r_w = wall_r * 1e-3
     row: dict[str, Any] = {"gap_R_mm": gR, "gap_L_mm": gL, "mu": mu, "lateral_mm": lateral, "entry_mm": entry,
                            "nose_r_mm": nose_r, "edge_r_mm": edge_r, "blocked_R_mm": bR, "blocked_L_mm": bL,
                            "squeeze_N": squeeze, "trigger_N": trigger, "stop_mm": stop_mm, "descend_mm_s": descend * 1e3,
                            "ramp_mm": ramp, "contact_tc_s": contact_tc, "side_R": sides[0], "side_L": sides[1],
-                           "wall_k_N_mm": wall_k if "wall" in sides else None, "box": "T3 Family Size", "box_mass_kg": m, "box_mm": (T * 1e3, H * 1e3)}
+                           "wall_k_N_mm": wall_k if "wall" in sides else None, "wall_r_mm": wall_r if "wall" in sides else None,
+                           "side_friction_N": side_friction_N, "mode": "place" if placing else "pick",
+                           "box": "T3 Family Size", "box_mass_kg": m, "box_mm": (T * 1e3, H * 1e3)}
     world, pairs, assets = [], [], []
     tc_box = 0.002
     pr_box = f'condim="3" solref="{_fmt(tc_box)} 1" solimp="0.95 0.99 0.0005 0.5 2"'
@@ -110,6 +126,16 @@ def simulate_t2f(box: GraspObject, gap: float | tuple[float, float] = 1.3, *, mu
     world.append('<geom name="table" type="box" pos="0 0 -0.01" size="0.8 0.4 0.01" contype="0" conaffinity="0" '
                  'rgba="0.8 0.8 0.8 1"/>')
     xml_t, g_t = _carton("obj", xl, T, W, H, m, I, com_z, r_e, "0.9 0.75 0.35 1")
+    if placing:
+        xml_t = xml_t.replace(f'pos="{_fmt((xl, 0, H / 2))}"', f'pos="{_fmt((xl, 0, H / 2 + place["start_mm"] * 1e-3))}"', 1)
+    if side_friction_N > 0:
+        fl = side_friction_N
+        xml_t = (xml_t.replace('<joint name="objx" type="slide" axis="1 0 0"/>',
+                               f'<joint name="objx" type="slide" axis="1 0 0" frictionloss="{_fmt(fl)}"/>')
+                 .replace('<joint name="objz" type="slide" axis="0 0 1"/>',
+                          f'<joint name="objz" type="slide" axis="0 0 1" frictionloss="{_fmt(fl)}"/>')
+                 .replace('<joint name="objth" type="hinge" axis="0 1 0"/>',
+                          f'<joint name="objth" type="hinge" axis="0 1 0" frictionloss="{_fmt(fl * H / 2)}"/>'))
     world.append(xml_t)
     boxes = {"obj": g_t}
     pairs.append(f'<pair geom1="obj" geom2="table" {fr(shelf_mu)} {pr_box}/>')
@@ -119,15 +145,31 @@ def simulate_t2f(box: GraspObject, gap: float | tuple[float, float] = 1.3, *, mu
             continue
         if kinds[tag] == "wall":
             tw = wall_t * 1e-3
-            world.append(f'<body name="n{tag}" pos="{_fmt((xl + s * (T / 2 + g_ * 1e-3 + tw / 2), 0, H / 2))}">'
+            rw = min(r_w, tw)
+            wg = [f'<geom name="n{tag}" type="box" size="{_fmt((tw / 2, W / 2, (H - rw) / 2))}" pos="0 0 {_fmt(-rw / 2)}" '
+                  f'mass="0" contype="0" conaffinity="0" rgba="0.6 0.45 0.3 1"/>']
+            names = [f"n{tag}"]
+            if rw > 0:
+                # The fold: the box-facing top corner rounded to rw, as `_carton` rounds the box folds.
+                if tw - rw > 1e-6:
+                    wg.append(f'<geom name="n{tag}_top" type="box" size="{_fmt(((tw - rw) / 2, W / 2, rw / 2))}" '
+                              f'pos="{_fmt((s * rw / 2, 0, H / 2 - rw / 2))}" mass="0" contype="0" conaffinity="0" '
+                              f'rgba="0.6 0.45 0.3 1"/>')
+                    names.append(f"n{tag}_top")
+                wg.append(f'<geom name="n{tag}_r" type="cylinder" size="{_fmt(rw)} {_fmt(W / 2)}" '
+                          f'pos="{_fmt((-s * (tw / 2 - rw), 0, H / 2 - rw))}" euler="{_fmt(math.pi / 2)} 0 0" mass="0" '
+                          f'contype="0" conaffinity="0" rgba="0.6 0.45 0.3 1"/>')
+                names.append(f"n{tag}_r")
+            world.append(f'<body name="n{tag}" pos="{_fmt((xs + s * (T / 2 + g_ * 1e-3 + tw / 2), 0, H / 2))}">'
                          f'<joint name="n{tag}x" type="slide" axis="1 0 0" stiffness="{_fmt(wall_k * 1e3)}" damping="20"/>'
-                         f'<inertial pos="0 0 0" mass="0.3" diaginertia="1e-3 1e-3 1e-3"/>'
-                         f'<geom name="n{tag}" type="box" size="{_fmt((tw / 2, W / 2, H / 2))}" mass="0" contype="0" '
-                         f'conaffinity="0" rgba="0.6 0.45 0.3 1"/></body>')
-            boxes[f"n{tag}"] = [f"n{tag}"]
+                         f'<inertial pos="0 0 0" mass="0.3" diaginertia="1e-3 1e-3 1e-3"/>{"".join(wg)}</body>')
+            boxes[f"n{tag}"] = names
             pairs.append(f'<pair geom1="obj" geom2="n{tag}" {fr(carton_mu)} {pr_box}/>')
+            for gn in names[1:]:
+                for tg in g_t:
+                    pairs.append(f'<pair geom1="{tg}" geom2="{gn}" {fr(carton_mu)} {pr_box}/>')
             continue
-        x_n = xl + s * (T + g_ * 1e-3)
+        x_n = xs + s * (T + g_ * 1e-3)
         xml_n, g_n = _carton(f"n{tag}", x_n, T, W, H, m, I, com_z, r_e, "0.85 0.7 0.4 1")
         world.append(xml_n)
         boxes[f"n{tag}"] = g_n
@@ -140,6 +182,8 @@ def simulate_t2f(box: GraspObject, gap: float | tuple[float, float] = 1.3, *, mu
     # The arm aims for centred boxes, each nose's lowest point (nose_r out from the flat face) on its gap's centre.
     aim = {s: T / 2 + (open_aim_gap if kinds[tag] == "open" else g_) * 1e-3 / 2 - nose_r * 1e-3
            for s, tag, g_ in ((1, "R", gR), (-1, "L", gL))}
+    if placing:
+        aim = {1: T / 2, -1: T / 2}  # the flat faces on the held box
     pad_x = (aim[1] + aim[-1]) / 2 - FACE_TO_PAD
     th = math.asin(max(0.0, pad_x - FACE_X0) / CRANK)
     drop = math.tan(th)
@@ -170,6 +214,8 @@ def simulate_t2f(box: GraspObject, gap: float | tuple[float, float] = 1.3, *, mu
                 for fg in f_geoms[tag]:
                     pairs.append(f'<pair geom1="{fg}" geom2="{gname}" {fr(mu)} {pr_f}/>')
     z0 = H + clear * 1e-3
+    if placing:
+        z0 = H + place["start_mm"] * 1e-3 - entry * 1e-3
     xml = f"""<mujoco model="t2f">
   <compiler angle="radian" autolimits="true" inertiafromgeom="false"/>
   <option timestep="{_fmt(dt)}" gravity="0 0 {-G}" integrator="implicitfast" cone="elliptic" impratio="10" iterations="80" ls_iterations="30"/>
@@ -184,6 +230,7 @@ def simulate_t2f(box: GraspObject, gap: float | tuple[float, float] = 1.3, *, mu
   </worldbody>
   <contact>{''.join(pairs)}</contact>
   <equality>
+    {'<weld name="holder" body1="obj" solref="0.002 1"/>' if placing else ''}
     <joint joint1="bzR" joint2="bxR" polycoef="0 {_fmt(-drop)} 0 0 0" solref="{_fmt(4 * dt)} 1"/>
     <joint joint1="bzL" joint2="bxL" polycoef="0 {_fmt(-drop)} 0 0 0" solref="{_fmt(4 * dt)} 1"/>
   </equality>
@@ -198,7 +245,8 @@ def simulate_t2f(box: GraspObject, gap: float | tuple[float, float] = 1.3, *, mu
     data = mujoco.MjData(model)
     return _run(model, data, row, boxes, kinds, f_geoms, dict(H=H, T=T, entry=entry * 1e-3, clear=clear * 1e-3,
                                                        ramp=ramp * 1e-3, v=descend, trigger=trigger,
-                                                       stop=stop_mm * 1e-3, squeeze=squeeze, dt=dt), record)
+                                                       stop=stop_mm * 1e-3, squeeze=squeeze, dt=dt, wall_k=wall_k,
+                                                       place=place if placing else None), record)
 
 
 def _run(model, data, row, boxes, kinds, f_geoms, p, record) -> dict[str, Any]:
@@ -234,9 +282,27 @@ def _run(model, data, row, boxes, kinds, f_geoms, p, record) -> dict[str, Any]:
     kp_b, kv_b = 2e5, 2 * math.sqrt(2e5 * 0.8)
     # Through the parallel coupling the blade's weight closes it with m g tan(theta); the drive carries it.
     ff = -M_BLADE * 9.81 * row["drop_per_mm"]
+    pl = p.get("place")
     D = p["clear"] + p["entry"]
+    t_go = 0.0
+    walls = [t_ for t_ in ("R", "L") if kinds[t_] == "wall"]
+    held_ref = q_hold = None
+    if pl is not None:
+        D = (pl["start_mm"] + pl["past_mm"]) * 1e-3
+        p = {**p, "clear": 0.0}
+        t_go = 0.15  # the weld lets go at 0.1 s, once the squeeze holds the box
+        eq_h = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_EQUALITY, "holder")
     t_end = 10.0
     while t < t_end:
+        if pl is not None and t < t_go:
+            if t >= 0.1 and data.eq_active[eq_h]:
+                data.eq_active[eq_h] = 0
+            for tag in ("R", "L"):
+                data.ctrl[1 if tag == "R" else 2] = ff + p["squeeze"]
+            data.ctrl[0] = 0.0
+            mujoco.mj_step(model, data)
+            t = data.time
+            continue
         # The arm: ramp, steady descent, stop at the trigger or the entry depth.
         if phase == "descend":
             if z < p["ramp"] and v < p["v"]:
@@ -256,9 +322,16 @@ def _run(model, data, row, boxes, kinds, f_geoms, p, record) -> dict[str, Any]:
             data.ctrl[0] = -z
         for tag in ("R", "L"):
             q, qd = data.qpos[jq(f"bx{tag}")], data.qvel[jv(f"bx{tag}")]
+            i = 1 if tag == "R" else 2
+            if pl is not None:
+                if phase in ("descend", "braking", "settle"):
+                    data.ctrl[i] = ff + p["squeeze"]
+                else:
+                    fade = max(0.0, 1.0 - (t - t_rel) / 0.1)
+                    data.ctrl[i] = ff + p["squeeze"] * fade - kp_b * (q - q_hold[tag]) * (1.0 - fade) - kv_b * qd * (1.0 - fade)
+                continue
             if phase in ("descend", "braking", "settle"):
                 aim_err[tag] = max(aim_err[tag], abs(q))
-            i = 1 if tag == "R" else 2
             data.ctrl[i] = ff + (p["squeeze"] if phase in ("close", "lift", "hold") else -kp_b * q - kv_b * qd)
         mujoco.mj_step(model, data)
         t = data.time
@@ -281,8 +354,12 @@ def _run(model, data, row, boxes, kinds, f_geoms, p, record) -> dict[str, Any]:
             acc[f"feel{tag}_up"] += max(0.0, -f_box[2])
         for k in ("nR_x", "nL_x", "obj_x", "obj_down", "nR_down", "nL_down", "feelR_up", "feelL_up"):
             buf[k].append(abs(acc.get(k, 0.0)))
+        for t_ in walls:
+            buf[f"wall{t_}_spring"].append(p["wall_k"] * 1e3 * abs(qp(f"n{t_}x")))
         avg = {k: sum(b_) / len(b_) for k, b_ in buf.items()}
         ent = phase in ("descend", "braking", "settle")
+        if pl is not None and phase == "release":
+            ent = False
         for k, v_ in avg.items():
             key = f"{k}_{'entry' if ent else 'hold'}"
             pk[key] = max(pk[key], v_)
@@ -302,14 +379,34 @@ def _run(model, data, row, boxes, kinds, f_geoms, p, record) -> dict[str, Any]:
             row["push_settled_N"] = max([0.0] + [avg.get(f"n{t_}_x", 0.0) for t_ in ("R", "L") if kinds[t_] == "box"])
             on_stop = all(data.qpos[jq(f"fz{tg}")] < 0.1e-3 for tg in ("R", "L"))
             row["on_lower_stops"] = bool(on_stop)
+            row["float_at_check_R_mm"] = float(data.qpos[jq("fzR")]) * 1e3
+            row["float_at_check_L_mm"] = float(data.qpos[jq("fzL")]) * 1e3
+            if pl is not None:
+                bottom = pl["start_mm"] * 1e-3 + qp("objz") - abs(qp("objth")) * p["T"] / 2
+                row["seat_height_mm"] = bottom * 1e3
+                row["seated"] = bool(bottom <= pl["seat_mm"] * 1e-3)
+                if not (row["seated"] and on_stop):
+                    break
+                phase, t_rel = "release", t
+                q_hold = {tg: float(data.qpos[jq(f"bx{tg}")]) for tg in ("R", "L")}
+                held_ref = {n: qp(f"{n}z") for n in movers if n == "obj" or kinds.get(n[1:]) == "box"}
+                continue
             if not on_stop or row.get("stopped_by") == "trigger":
                 break
             phase, t_close = "close", t
+        if phase == "release" and t - t_rel >= 0.1:
+            phase, t_lift, D_reached = "lift", t, z
+        if pl is not None and phase == "lift":
+            drag_pk = max([drag_pk or 0.0] + [qp(f"{n}z") - held_ref[n] for n in held_ref if n != "obj"])
+            row["held_box_drag_mm"] = max(row.get("held_box_drag_mm", 0.0), (qp("objz") - held_ref["obj"]) * 1e3)
+            if t - t_lift >= 1.0:
+                row["lifted_out"] = True
+                break
         if phase == "close" and t - t_close >= 0.3:
             phase, t_lift, D_reached = "lift", t, z
             target_ref = data.qpos[jq("objz")] - data.qpos[jq("base_z")]
             nb_ref = {n: qp(f"{n}z") for n in others if kinds[n[1]] == "box"}
-        if phase == "lift":
+        if phase == "lift" and pl is None:
             rel = data.qpos[jq("objz")] - data.qpos[jq("base_z")]
             slip_pk = max(slip_pk or 0.0, abs(rel - target_ref))
             drag_pk = max([drag_pk or 0.0] + [qp(f"{n}z") - nb_ref[n] for n in nb_ref])
@@ -344,23 +441,48 @@ def _run(model, data, row, boxes, kinds, f_geoms, p, record) -> dict[str, Any]:
         "slip_mm": None if slip_pk is None else slip_pk * 1e3, "drag_mm": None if drag_pk is None else drag_pk * 1e3,
         "dropped": bool(row.get("dropped", False)), "t_end_s": t,
     })
-    # The 5 N cap is the neighbours'; a case wall's load is reported, not capped.
+    # The 5 N cap is the neighbours'. A case wall's load (SIM, 5:34 PM PST) is the larger of the feelers' push on it and
+    # its spring force, 5 ms, in the entry and the hold: capped at 5 N but reported apart, its fails flagged on their own.
     push = max([0.0] + [row[f"push_{t_}{h}_N"] for t_ in ("R", "L") if kinds[t_] == "box" for h in ("", "_hold")])
     row["push_box_N"] = push
+    wall = 0.0
+    for t_ in walls:
+        for h in ("entry", "hold"):
+            wall = max(wall, pk.get(f"n{t_}_x_{h}", 0.0), pk.get(f"wall{t_}_spring_{h}", 0.0))
+    row["wall_load_N"] = wall if walls else None
+    row["wall_over_cap"] = bool(walls) and wall >= 5.0
+    if pl is not None:
+        row["tops_N"] = max(pk.get("nR_down_entry", 0.0), pk.get("nL_down_entry", 0.0),
+                            pk.get("nR_down_hold", 0.0), pk.get("nL_down_hold", 0.0))
+        row["held_box_down_N"] = max(pk.get("obj_down_entry", 0.0), pk.get("obj_down_hold", 0.0))
     fails = []
     if push >= 5.0:
         fails.append("neighbour pushed 5 N")
     if row["tops_N"] >= 15.0:
         fails.append("box top 15 N")
-    if row["entered"]:
-        if row["dropped"] or (row["slip_mm"] or 0) > 2.0:
-            fails.append("slips")
-        if (row["drag_mm"] or 0) > 2.0:
-            fails.append("neighbour dragged up")
-    row["fails"] = fails
-    row["outcome"] = ("enters and holds" if row["entered"] and not fails else
-                      "floats at the trigger, no close" if not row["entered"] else "enters")
+    if pl is not None:
+        placed = bool(row.get("seated") and row.get("on_lower_stops") and row.get("lifted_out")
+                      and (drag_pk or 0.0) <= 2e-3 and row.get("held_box_drag_mm", 0.0) <= 2.0)
+        row["drag_mm"] = None if drag_pk is None else drag_pk * 1e3
+        if row.get("lifted_out") and (drag_pk or 0.0) > 2e-3:
+            fails.append("dragged up on the lift-out")
+        row["placed"] = placed and not fails
+        row["entered"] = bool(row.get("seated"))
+        row["fails"] = fails
+        row["outcome"] = ("places" if row["placed"] else "floats, not placed" if not fails else "fails")
+    else:
+        if row["entered"]:
+            if row["dropped"] or (row["slip_mm"] or 0) > 2.0:
+                fails.append("slips")
+            if (row["drag_mm"] or 0) > 2.0:
+                fails.append("neighbour dragged up")
+        row["fails"] = fails
+        row["outcome"] = ("enters and holds" if row["entered"] and not fails else
+                          "floats at the trigger, no close" if not row["entered"] else "enters")
     row["passed"] = not fails
+    row["result_class"] = ("fail" if fails else "wall over 5 N" if row["wall_over_cap"] else
+                           ("places" if row.get("placed") else "safe float") if pl is not None else
+                           ("pick" if row["entered"] else "safe float"))
     if record:
         row["trace"] = {k: v_ for k, v_ in trace.items()}
     return row
