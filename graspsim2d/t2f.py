@@ -480,9 +480,13 @@ def _run(model, data, row, boxes, kinds, f_geoms, p, record) -> dict[str, Any]:
         row["outcome"] = ("enters and holds" if row["entered"] and not fails else
                           "floats at the trigger, no close" if not row["entered"] else "enters")
     row["passed"] = not fails
-    row["result_class"] = ("fail" if fails else "wall over 5 N" if row["wall_over_cap"] else
-                           ("places" if row.get("placed") else "safe float") if pl is not None else
-                           ("pick" if row["entered"] else "safe float"))
+    if fails:
+        row["result_class"] = "fail"
+    else:
+        row["result_class"] = (("places" if row.get("placed") else "not placed") if pl is not None else
+                               ("pick" if row["entered"] else "safe float"))
+        if row["wall_over_cap"]:
+            row["result_class"] += ", wall over 5 N"
     if record:
         row["trace"] = {k: v_ for k, v_ in trace.items()}
     return row
